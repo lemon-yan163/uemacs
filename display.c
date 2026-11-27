@@ -22,6 +22,7 @@
 #include "wrapper.h"
 #include "utf8.h"
 #include "util.h"
+#include "highlight.h"
 
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -51,8 +52,49 @@ static void modeline(struct window *wp);
  * screen image again, for a case that does not repeat the way a single
  * window's mode line does.
  */
-static unsigned char shown_modeline[MAXCOL];
+static unicode_t shown_modeline[MAXCOL];
 static int shown_modeline_row = -1;
+
+#define LINE_NUMBER_MIN_WIDTH 3
+
+static int buffer_line_count(struct buffer *bp)
+{
+	struct line *lp;
+	int lines = 0;
+
+	if (bp->b_nlines >= 0)
+		return bp->b_nlines;
+	for (lp = line_next(bp->b_linep); lp != bp->b_linep; lp = line_next(lp))
+		lines++;
+	bp->b_nlines = lines;
+	return lines;
+}
+
+/*
+ * The width of the line-number gutter, or zero when it is turned off or
+ * the terminal is too narrow to spare it.  The number column follows
+ * Vim's numberwidth=4 rule: at least three digits plus one space.
+ */
+static int line_number_gutter(struct buffer *bp)
+{
+	int lines;
+	int digits = 1;
+
+	if (!line_numbers)
+		return 0;
+
+	lines = buffer_line_count(bp);
+	while (lines >= 10) {
+		lines /= 10;
+		digits++;
+	}
+	if (digits < LINE_NUMBER_MIN_WIDTH - 1)
+		digits = LINE_NUMBER_MIN_WIDTH - 1;
+
+	if (term.t_ncol <= digits + 1)
+		return 0;
+	return digits + 1;
+}
 
 /*
  * Take the terminal over for editing.  There is nothing to allocate:
@@ -63,6 +105,8 @@ void display_open(void)
 	tcapopen();				/* open the screen */
 	tcapkopen();				/* open the keyboard */
 	tcaprev(FALSE);
+	tcapcolor(0);
+	tcapcursor(TRUE);
 }
 
 /*
@@ -72,12 +116,17 @@ void display_open(void)
  */
 void display_close(void)
 {
+	ssize_t ignored;
+
 	msg_erase();
 	movecursor(term.t_nrow, 0);
+	tcapcolor(0);
+	tcapcursor(TRUE);
 	ttflush();
 	tcapclose();
 	tcapkclose();
-	write(1, "\r", 1);
+	ignored = write(1, "\r", 1);
+	(void)ignored;
 }
 
 static void ttputs(const char *s)
@@ -99,8 +148,55 @@ struct paint {
 	int col;				/* column in the line */
 	int offset;				/* leftmost column shown */
 	int out;				/* columns actually painted */
+	int width;				/* text columns on the screen */
+	int color;				/* what the terminal is set to */
 	bool overflow;				/* ran off the right edge */
 };
+
+/*
+ * The colors, numbered the way Vim's default dark scheme numbers them.
+ * Using the same terminal color numbers as Vim means the two editors
+ * agree even when the user has redefined what a color looks like.
+ */
+enum {
+	COLOR_NORMAL = 0,
+	COLOR_STATEMENT = 11,			/* Vim Statement */
+	COLOR_CONSTANT = 13,			/* Vim Constant, String, Number */
+	COLOR_COMMENT = 14,			/* Vim Comment */
+	COLOR_PREPROC = 81,			/* Vim PreProc */
+	COLOR_TYPE = 121,			/* Vim Type */
+	COLOR_SPECIAL = 224,			/* Vim Special */
+};
+
+static int class_color(int class)
+{
+	switch (class) {
+	case HL_COMMENT:
+		return COLOR_COMMENT;
+	case HL_STRING:
+		return COLOR_CONSTANT;
+	case HL_PREPROC:
+		return COLOR_PREPROC;
+	case HL_KEYWORD:
+		return COLOR_STATEMENT;
+	case HL_TYPE:
+		return COLOR_TYPE;
+	case HL_NUMBER:
+		return COLOR_CONSTANT;
+	case HL_ESCAPE:
+		return COLOR_SPECIAL;
+	default:
+		return COLOR_NORMAL;
+	}
+}
+
+static void set_color(struct paint *p, int color)
+{
+	if (p->color == color)
+		return;
+	p->color = color;
+	tcapcolor(color);
+}
 
 /*
  * One column.  Everything that expands to several of them comes through
@@ -109,7 +205,7 @@ struct paint {
  */
 static void paint_raw(struct paint *p, unicode_t c)
 {
-	if (p->col >= p->offset + term.t_ncol) {
+	if (p->col >= p->offset + p->width) {
 		p->overflow = true;
 		p->col++;
 		return;
@@ -122,12 +218,45 @@ static void paint_raw(struct paint *p, unicode_t c)
 }
 
 /*
+ * A wide character takes two columns on the screen.  It cannot be shown
+ * at all if it would straddle either edge, so it is dropped whole rather
+ * than split in half.
+ */
+static void paint_wide(struct paint *p, unicode_t c, int width)
+{
+	if (p->col + width > p->offset + p->width) {
+		p->overflow = true;
+		p->col += width;
+		return;
+	}
+	if (p->col >= p->offset) {
+		ttputc(c);
+		p->out += width;
+	} else if (p->col + width > p->offset) {
+		/*
+		 * The left edge cuts this one in half.  Fill the part
+		 * that is still on screen with spaces, or everything
+		 * after it would move left by a column.
+		 */
+		int visible = p->col + width - p->offset;
+
+		while (visible-- > 0) {
+			ttputc(' ');
+			p->out++;
+		}
+	}
+	p->col += width;
+}
+
+/*
  * One character, expanded the way the screen shows it.  util.h's
  * next_column() says how wide each of these comes out, and the two have
  * to keep agreeing or the cursor lands in the wrong place.
  */
 static void paint_char(struct paint *p, unicode_t c)
 {
+	int width;
+
 	if (c == '\t') {
 		do {
 			paint_raw(p, ' ');
@@ -155,7 +284,17 @@ static void paint_char(struct paint *p, unicode_t c)
 		return;
 	}
 
-	paint_raw(p, c);
+	width = utf8_width(c);
+	if (width <= 0) {
+		/* a combining mark belongs to the character before it */
+		if (p->col >= p->offset && p->col < p->offset + p->width)
+			ttputc(c);
+		return;
+	}
+	if (width == 1)
+		paint_raw(p, c);
+	else
+		paint_wide(p, c, width);
 }
 
 static void paint_bytes(struct paint *p, char *text, int from, int to)
@@ -178,6 +317,19 @@ static bool word_ok(char *text, int from, int to)
 {
 	char word[128];
 	int len = to - from;
+	int i = from;
+
+	/*
+	 * The dictionaries are English.  A word in a script they do not
+	 * cover would come back misspelled every time, so leave it alone.
+	 */
+	while (i < to) {
+		unicode_t c;
+
+		i += utf8_to_unicode(text, i, to, &c);
+		if (c >= 0x2E80)
+			return true;
+	}
 
 	// We're not doing German or Finnish...
 	if (len >= sizeof(word))
@@ -227,23 +379,65 @@ static bool is_token(unsigned char c)
  * Paint one row of the screen, straight from the line it shows.
  *
  * 'lp' is NULL for a row past the end of the buffer, 'offset' is the
- * first column to show, and 'check' asks for the spell checking.
+ * first column to show, and 'check' asks for the spell checking.  'hl'
+ * is the syntax state at the start of the line, or NULL when the buffer
+ * is not being colored.
  *
  * The word scanning walks the line's own UTF-8 rather than anything the
  * layout has been through, so a tab or the right margin cannot break a
  * word in half before hunspell sees it.
  */
-static void paint_line(int row, struct line *lp, int offset, bool check)
+static void paint_line(int row, struct line *lp, int offset, bool check,
+		       struct highlight *hl, int lineno, int gutter)
 {
-	struct paint p = { .offset = offset };
+	int text_width = term.t_ncol - gutter;
+	struct paint p = { .offset = offset, .width = text_width,
+			   .out = gutter, .color = -1 };
 	char *text = lp ? lp->l_text : NULL;
 	int len = lp ? line_length(lp) : 0;
+	unsigned char *classes = NULL;
 	int i = 0;
 
+	if (lp && hl) {
+		classes = malloc(len ? len : 1);
+		if (classes)
+			highlight_line(text, len, hl, classes);
+		else
+			highlight_scan(text, len, hl);
+	}
+
 	movecursor(row, 0);
+	if (gutter) {
+		char num[32];
+		int nlen, k;
+
+		if (lineno > 0)
+			nlen = snprintf(num, sizeof(num), "%*d ",
+					gutter - 1, lineno);
+		else {
+			memset(num, ' ', sizeof(num));
+			nlen = gutter;
+		}
+		if (nlen > gutter) {
+			for (k = 0; k < gutter - 1; k++)
+				num[k] = '#';
+			num[gutter - 1] = ' ';
+			nlen = gutter;
+		}
+		tcapcolor(COLOR_COMMENT);
+		for (k = 0; k < gutter; k++)
+			ttputc(k < nlen ? num[k] : ' ');
+		tcapcolor(0);
+	}
+
+	movecursor(row, gutter);
+	set_color(&p, 0);
 
 	while (i < len) {
+		int class = classes ? classes[i] : HL_NORMAL;
+
 		if (!is_token(text[i])) {
+			set_color(&p, class_color(class));
 			paint_bytes(&p, text, i, i + 1);
 			i++;
 			continue;
@@ -267,23 +461,53 @@ static void paint_line(int row, struct line *lp, int offset, bool check)
 				break;
 		}
 
-		paint_word(&p, text, start, i, check && word);
+		set_color(&p, class_color(class));
+		paint_word(&p, text, start, i,
+			   check && word && class == HL_NORMAL);
 	}
 
+	set_color(&p, 0);
+	free(classes);
 	shown_col = p.out;
 	tcapeeol();
 
 	/* the markers that say the line carries on past the edge */
 	if (p.overflow) {
 		movecursor(row, term.t_ncol - 1);
+		set_color(&p, 0);
 		ttputc('$');
 		shown_col = term.t_ncol;
 	}
 	if (offset) {
-		movecursor(row, 0);
+		movecursor(row, gutter);
+		set_color(&p, 0);
 		ttputc('$');
-		shown_col = 1;
+		shown_col = gutter + 1;
 	}
+}
+
+/*
+ * Work out the syntax state where 'lp' begins, by walking the buffer
+ * from its first line.  The files this editor is meant for are small
+ * enough that doing it again for every repaint is cheaper than keeping
+ * a cache and getting its invalidation wrong.
+ */
+static bool highlight_at_line(struct buffer *bp, struct line *lp,
+			      struct highlight *hl)
+{
+	int mode = highlight_mode(bp->b_fname);
+	struct line *p;
+
+	if (!(bp->b_mode & MDHILITE))
+		return false;
+	if (mode == HL_MODE_NONE)
+		return false;
+
+	highlight_reset(hl, mode);
+	for (p = line_next(bp->b_linep); p != lp && p != bp->b_linep;
+	     p = line_next(p))
+		highlight_scan(p->l_text, line_length(p), hl);
+	return true;
 }
 
 /*
@@ -293,10 +517,20 @@ static void paint_window(struct window *wp, bool check)
 {
 	struct line *end = wp->w_bufp->b_linep;
 	struct line *lp = wp->w_linep;
+	struct highlight hl;
+	bool hl_on = highlight_at_line(wp->w_bufp, lp, &hl);
+	int gutter = line_number_gutter(wp->w_bufp);
+	int lineno = 1;
+	int empty = line_next(end) == end;
+	struct line *p;
+
+	for (p = line_next(end); p != lp && p != end; p = line_next(p))
+		lineno++;
 
 	for (int i = 0; i < wp->w_ntrows; i++) {
 		int row = wp->w_toprow + i;
 		bool eob = lp == end;
+		bool emptyline = eob && empty && i == 0;
 
 		/*
 		 * Only the window the cursor is in can be scrolled
@@ -304,11 +538,14 @@ static void paint_window(struct window *wp, bool check)
 		 * current dot, and cursor_row is a screen row that means
 		 * nothing anywhere else.
 		 */
-		paint_line(row, eob ? NULL : lp,
+		paint_line(row, emptyline ? end : (eob ? NULL : lp),
 			   wp == curwp && row == cursor_row ? left_column : 0,
-			   check);
-		if (!eob)
+			   check, hl_on ? &hl : NULL,
+			   emptyline ? 1 : (eob ? 0 : lineno), gutter);
+		if (!eob) {
 			lp = line_next(lp);
+			lineno++;
+		}
 	}
 	modeline(wp);
 }
@@ -368,10 +605,41 @@ static void update_window(struct window *wp, int oldbound)
 		 * the buffer, exactly so that nobody has to paint one
 		 * window's edit at another window's dot.
 		 */
-		paint_line(cursor_row, wp->w_dotp, 0, check);
-		if (wp->w_flag & WFMODE)
-			modeline(wp);
-	} else if (!(wp->w_flag & ~(WFMOVE | WFMODE)) && !bound && !oldb) {
+		struct highlight hl;
+		bool hl_on = highlight_at_line(wp->w_bufp, wp->w_dotp, &hl);
+		bool same_state = true;
+
+		// A block-comment delimiter changes every line below it.
+		if (hl_on) {
+			struct highlight after = hl;
+
+			highlight_scan(wp->w_dotp->l_text,
+				       line_length(wp->w_dotp), &after);
+			same_state = after.in_comment == hl.in_comment;
+		}
+
+		if (same_state) {
+			int gutter = line_number_gutter(wp->w_bufp);
+			int lineno = 1;
+			struct line *p;
+
+			for (p = line_next(wp->w_bufp->b_linep);
+			     p != wp->w_dotp && p != wp->w_bufp->b_linep;
+			     p = line_next(p))
+				lineno++;
+			if (wp->w_dotp == wp->w_bufp->b_linep)
+				lineno = line_next(wp->w_bufp->b_linep) ==
+					 wp->w_bufp->b_linep ? 1 : 0;
+
+			paint_line(cursor_row, wp->w_dotp, 0, check,
+				   hl_on ? &hl : NULL, lineno, gutter);
+			if (wp->w_flag & WFMODE)
+				modeline(wp);
+			return;
+		}
+	}
+
+	if (!(wp->w_flag & ~(WFMOVE | WFMODE)) && !bound && !oldb) {
 		/*
 		 * The dot moved and the frame did not have to follow it -
 		 * reframe() sets WFHARD when it does - so no text changed
@@ -387,12 +655,23 @@ void update_now(void)
 {
 	struct window *wp;
 	int oldbound = left_column;
+	int redraw = FALSE;
 
 	for (wp = window_head; wp != NULL; wp = wp->w_wndp)
 		if (wp->w_flag)
 			reframe(wp);		/* check the framing */
 
 	update_cursor_position();				/* currow, curcol and lbound */
+
+	if (screen_garbage != FALSE)
+		redraw = TRUE;
+	for (wp = window_head; wp != NULL; wp = wp->w_wndp)
+		if (wp->w_flag)
+			redraw = TRUE;
+	if (left_column != oldbound)
+		redraw = TRUE;
+	if (redraw)
+		tcapcursor(FALSE);
 
 	if (screen_garbage != FALSE) {
 		/* the screen is not what we think it is; start over */
@@ -421,7 +700,9 @@ void update_now(void)
 	}
 
 	/* update the cursor and flush the buffers */
-	movecursor(cursor_row, cursor_col - left_column);
+	movecursor(cursor_row, line_number_gutter(curwp->w_bufp) + cursor_col - left_column);
+	if (redraw)
+		tcapcursor(TRUE);
 	ttflush();
 
 	/* a resize that arrived while we were painting */
@@ -534,25 +815,48 @@ static void update_cursor_position(void)
 
 	/*
 	 * If the cursor has run off the right, scroll the line sideways
-	 * far enough to show it.  lbound is the leftmost column that
+	 * far enough to show it.  left_column is the leftmost column that
 	 * still fits, and paint_line() drops everything to the left of
 	 * it.
+	 *
+	 * Keep the view where it is while the cursor moves around inside
+	 * it.  The old code reset to column zero as soon as the cursor was
+	 * left of the right edge, which made a long line jump all the way
+	 * back to its start.
 	 */
-	if (cursor_col >= term.t_ncol - 1) {
-		int rcursor = ((cursor_col - term.t_ncol) % term.t_scrsiz)
-			      + term.t_margin;
-		left_column = cursor_col - rcursor + 1;
-	} else
-		left_column = 0;
+	{
+		int text_width = term.t_ncol - line_number_gutter(curbp);
+		int margin = term.t_margin;
+
+		if (text_width < 1)
+			text_width = 1;
+		if (margin >= text_width)
+			margin = text_width / 4;
+		if (margin < 1)
+			margin = 1;
+
+		if (cursor_col < left_column)
+			left_column = cursor_col - margin;
+		else if (cursor_col - left_column >= text_width)
+			left_column = cursor_col - text_width + margin + 1;
+		if (left_column < 0)
+			left_column = 0;
+	}
 }
 
 /*
  * Add one character to the mode line image, expanding it the way the
  * screen would, and marking an overlong line with a '$' in the last
  * column.  The column counter is carried in *np.
+ *
+ * The image is one unicode character per screen column, with a zero in
+ * the column after a wide character.  That keeps a Chinese file name
+ * lined up without having to count UTF-8 bytes while painting.
  */
-static void modeline_putc(unsigned char *mline, int *np, int c)
+static void modeline_putc(unicode_t *mline, int *np, int c)
 {
+	int width;
+
 	/* In case somebody passes us a signed char.. */
 	if (c < 0) {
 		c += 256;
@@ -560,8 +864,9 @@ static void modeline_putc(unsigned char *mline, int *np, int c)
 			return;
 	}
 
-	if (*np >= term.t_ncol) {
-		mline[term.t_ncol - 1] = '$';
+	if (*np >= term.t_ncol || *np >= MAXCOL) {
+		if (term.t_ncol > 0 && term.t_ncol <= MAXCOL)
+			mline[term.t_ncol - 1] = '$';
 		(*np)++;
 		return;
 	}
@@ -593,7 +898,34 @@ static void modeline_putc(unsigned char *mline, int *np, int c)
 		return;
 	}
 
-	mline[(*np)++] = c;
+	width = utf8_width(c);
+	if (width <= 0)
+		width = 1;
+
+	if (*np + width > term.t_ncol || *np + width > MAXCOL) {
+		if (term.t_ncol > 0 && term.t_ncol <= MAXCOL)
+			mline[term.t_ncol - 1] = '$';
+		*np = term.t_ncol;
+		return;
+	}
+
+	mline[*np] = c;
+	for (int i = 1; i < width; i++)
+		mline[*np + i] = 0;
+	*np += width;
+}
+
+static void modeline_puts(unicode_t *mline, int *np, const char *s)
+{
+	int len = strlen(s);
+	int i = 0;
+
+	while (i < len) {
+		unicode_t c;
+
+		i += utf8_to_unicode((char *)s, i, len, &c);
+		modeline_putc(mline, np, (int)c);
+	}
 }
 
 /*
@@ -604,17 +936,16 @@ static void modeline_putc(unsigned char *mline, int *np, int c)
  */
 static void modeline(struct window *wp)
 {
-	char *cp;
-	int c;
 	int n;					/* cursor position count */
 	struct buffer *bp;
 	int i;					/* loop index */
 	int lchar;				/* character to draw line in buffer with */
 	int firstm;				/* is this the first mode? */
 	char tline[NLINE];			/* buffer for part of mode line */
-	unsigned char mline[MAXCOL];		/* the assembled mode line */
+	unicode_t mline[MAXCOL];		/* the assembled mode line */
 
-	memset(mline, ' ', sizeof(mline));
+	for (i = 0; i < term.t_ncol && i < MAXCOL; i++)
+		mline[i] = ' ';
 	n = 0;
 	if (wp == curwp)			/* mark the current buffer */
 		lchar = '-';
@@ -636,13 +967,9 @@ static void modeline(struct window *wp)
 	strcat(tline, " ");
 	strcat(tline, VERSION);
 	strcat(tline, ": ");
-	cp = &tline[0];
-	while ((c = *cp++) != 0)
-		modeline_putc(mline, &n, c);
+	modeline_puts(mline, &n, tline);
 
-	cp = &bp->b_bname[0];
-	while ((c = *cp++) != 0)
-		modeline_putc(mline, &n, c);
+	modeline_puts(mline, &n, bp->b_bname);
 
 	strcpy(tline, " (");
 
@@ -662,16 +989,10 @@ static void modeline(struct window *wp)
 		}
 	strcat(tline, ") ");
 
-	cp = &tline[0];
-	while ((c = *cp++) != 0)
-		modeline_putc(mline, &n, c);
+	modeline_puts(mline, &n, tline);
 
 	if (bp->b_fname[0] != 0 && strcmp(bp->b_bname, bp->b_fname) != 0) {
-		cp = &bp->b_fname[0];
-
-		while ((c = *cp++) != 0)
-			modeline_putc(mline, &n, c);
-
+		modeline_puts(mline, &n, bp->b_fname);
 		modeline_putc(mline, &n, ' ');
 	}
 
@@ -683,7 +1004,10 @@ static void modeline(struct window *wp)
 		int rows = wp->w_ntrows;
 		char *msg = NULL;
 
-		n -= 7;				/* strlen(" top ") plus a couple */
+		if (n > 7)
+			n -= 7;			/* strlen(" top ") plus a couple */
+		else
+			n = 0;
 		while (rows--) {
 			lp = line_next(lp);
 			if (lp == wp->w_bufp->b_linep) {
@@ -728,26 +1052,28 @@ static void modeline(struct window *wp)
 			}
 		}
 
-		cp = msg;
-		while ((c = *cp++) != 0)
-			modeline_putc(mline, &n, c);
+		modeline_puts(mline, &n, msg);
 	}
 
 	i = wp->w_toprow + wp->w_ntrows;
 
 	/* Already up there, and 145 bytes not to say it again. */
 	if (shown_modeline_row == i &&
-	    memcmp(shown_modeline, mline, term.t_ncol) == 0)
+	    memcmp(shown_modeline, mline,
+		   term.t_ncol * sizeof(unicode_t)) == 0)
 		return;
-	memcpy(shown_modeline, mline, term.t_ncol);
+	memcpy(shown_modeline, mline, term.t_ncol * sizeof(unicode_t));
 	shown_modeline_row = i;
 
 	/* and paint it, in reverse video across the full width */
 	movecursor(i, 0);
+	tcapcolor(0);
 	tcaprev(TRUE);
 	for (i = 0; i < term.t_ncol; i++)
-		ttputc(mline[i]);
+		if (mline[i])
+			ttputc(mline[i]);
 	tcaprev(FALSE);
+	tcapcolor(0);
 	shown_col = term.t_ncol;
 }
 
@@ -757,6 +1083,20 @@ void update_modeline(void)
 
 	for (wp = window_head; wp != NULL; wp = wp->w_wndp)
 		wp->w_flag |= WFMODE;
+}
+
+/*
+ * Turn the line-number gutter on or off.
+ */
+int cmd_toggle_line_numbers(int f, int n)
+{
+	struct window *wp;
+
+	line_numbers = !line_numbers;
+	left_column = 0;
+	for (wp = window_head; wp != NULL; wp = wp->w_wndp)
+		wp->w_flag |= WFHARD;
+	return TRUE;
 }
 
 /*
@@ -786,6 +1126,7 @@ void msg_erase(void)
 	if (display_commands == FALSE)
 		return;
 
+	tcapcolor(0);
 	if (can_erase_to_eol == TRUE)
 		tcapeeol();
 	else {
@@ -817,6 +1158,7 @@ static int msg_begin(void)
 	}
 
 	movecursor(term.t_nrow, 0);
+	tcapcolor(0);
 	return TRUE;
 }
 
@@ -884,17 +1226,61 @@ void msg_force(char *s)
 }
 
 /*
- * Write out a string. Update the physical cursor position. This assumes that
- * the characters in the string all have width "1"; if this is not the case
- * things will get screwed up a little.
+ * Write out a string.  Update the physical cursor position, counting
+ * wide characters as the two columns the terminal gives them.
  */
 void msg_append(const char *s)
 {
-	int c;
+	int len = strlen(s);
+	int i = 0;
 
-	while ((c = *s++) != 0) {
+	while (i < len) {
+		unicode_t c;
+		int width;
+
+		i += utf8_to_unicode((char *)s, i, len, &c);
+
+		if (c == '\t') {
+			do {
+				ttputc(' ');
+				++shown_col;
+			} while ((shown_col & tabmask) != 0);
+			continue;
+		}
+
+		if (c < 0x20) {
+			ttputc('^');
+			ttputc(c ^ 0x40);
+			shown_col += 2;
+			continue;
+		}
+
+		if (c == 0x7f) {
+			ttputc('^');
+			ttputc('?');
+			shown_col += 2;
+			continue;
+		}
+
+		if (c >= 0x80 && c <= 0xA0) {
+			static const char hex[] = "0123456789abcdef";
+			ttputc('\\');
+			ttputc(hex[c >> 4]);
+			ttputc(hex[c & 15]);
+			shown_col += 3;
+			continue;
+		}
+
+		width = utf8_width(c);
+		if (width < 0)
+			width = 1;
+		if (shown_col + width > term.t_ncol)
+			break;
 		ttputc(c);
-		++shown_col;
+		shown_col += width;
+
+		if (shown_col >= term.t_ncol)
+			break;
 	}
 }
 

@@ -1,6 +1,8 @@
 #ifndef UTIL_H_
 #define UTIL_H_
 
+#include "utf8.h"
+
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
 /* Safe zeroing, no complaining about overlap */
@@ -39,7 +41,7 @@ static inline int next_column(int old, unicode_t c)
 	if (c >= 0x80 && c <= 0xa0)
 		return old + 3;
 
-	return old + 1;
+	return old + utf8_width(c);
 }
 
 #endif				/* UTIL_H_ */

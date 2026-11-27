@@ -259,6 +259,8 @@ int addline(struct buffer *bp, char *text)
 	lp->l_bp = bp->b_linep->l_bp;
 	bp->b_linep->l_bp = lp;
 	lp->l_fp = bp->b_linep;
+	if (bp->b_nlines >= 0)
+		bp->b_nlines++;
 	if (bp->b_dotp == bp->b_linep)		/* If "." is at the end */
 		bp->b_dotp = lp;		/* move it to new line  */
 	return TRUE;
@@ -487,6 +489,7 @@ struct buffer *find_buffer(char *bname, int cflag, int bflag)
 		bp->b_mode = global_mode;
 		bp->b_nwnd = 0;
 		bp->b_linep = lp;
+		bp->b_nlines = 0;
 		bp->b_fstate.fs_what = FSTATE_UNKNOWN;
 		strcpy(bp->b_fname, "");
 		strcpy(bp->b_bname, bname);
@@ -518,6 +521,7 @@ int clear_buffer(struct buffer *bp)
 	bp->b_flag &= ~BFCHG;			/* Not changed          */
 	while ((lp = line_next(bp->b_linep)) != bp->b_linep)
 		line_free(lp);
+	bp->b_nlines = 0;
 	bp->b_dotp = bp->b_linep;		/* Fix "."              */
 	bp->b_doto = 0;
 	bp->b_markp = NULL;			/* Invalidate "mark"    */

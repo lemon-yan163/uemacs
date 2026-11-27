@@ -29,6 +29,7 @@
 #include "efunc.h"
 #include "line.h"
 #include "util.h"
+#include "utf8.h"
 
 static int echo_char(int c, int col);
 
@@ -165,8 +166,14 @@ int isearch(int f, int n)
 
 	c = keycode_to_char(expc = get_char());		/* Get the first character    */
 	if ((c == IS_FORWARD) || (c == IS_REVERSE)) {	/* Reuse old search string?   */
-		for (cpos = 0; search_pattern[cpos] != 0; cpos++)	/* Yup, find the length           */
-			col = echo_char(search_pattern[cpos], col);	/*  and re-echo the string    */
+		int plen = strlen(search_pattern);
+
+		for (cpos = 0; cpos < plen;) {		/* Yup, re-echo the string    */
+			unicode_t u;
+
+			cpos += utf8_to_unicode(search_pattern, cpos, plen, &u);
+			col = echo_char(u, col);
+		}
 		if (c == IS_REVERSE) {		/* forward search?            */
 			n = -1;			/* No, search in reverse      */
 			cmd_backward_character(TRUE, 1);	/* Be defensive about EOB     */
@@ -234,18 +241,24 @@ int isearch(int f, int n)
 
 		/* I guess we got something to search for, so search for it           */
 
-		search_pattern[cpos++] = c;		/* put the char in the buffer */
-		if (cpos >= NPAT) {		/* too many chars in string?  *//* Yup.  Complain about it    */
-			msg_printf("? Search string too long");
-			return TRUE;		/* Return an error            */
+		{
+			char utf8[6];
+			int bytes = unicode_to_utf8(c, utf8);
+
+			if (cpos + bytes >= NPAT) {	/* too many chars in string?  */
+				msg_printf("? Search string too long");
+				return TRUE;		/* Return an error            */
+			}
+			memcpy(search_pattern + cpos, utf8, bytes);
+			cpos += bytes;
+			search_pattern[cpos] = 0;	/* null terminate the buffer  */
+			col = echo_char(c, col);	/* Echo the character         */
+			if (!status) {			/* If we lost last time       */
+				ttputc(BELL);		/* Feep again                 */
+				ttflush();		/* see that the feep feeps    */
+			} else /* Otherwise, we must have won */ if (!(status = checknext(utf8, bytes, search_pattern, n)))	/* See if match         */
+				status = scanmore(search_pattern, n);	/*  or find the next match    */
 		}
-		search_pattern[cpos] = 0;			/* null terminate the buffer  */
-		col = echo_char(c, col);	/* Echo the character         */
-		if (!status) {			/* If we lost last time       */
-			ttputc(BELL);		/* Feep again                 */
-			ttflush();		/* see that the feep feeps    */
-		} else /* Otherwise, we must have won */ if (!(status = checknext(c, search_pattern, n)))	/* See if match         */
-			status = scanmore(search_pattern, n);	/*  or find the next match    */
 		c = keycode_to_char(expc = get_char());	/* Get the next char          */
 	}					/* for {;;} */
 }
@@ -260,15 +273,15 @@ int isearch(int f, int n)
  * If the compare fails, we return FALSE and assume the caller will call
  * scanmore or something.
  *
- * char chr;		Next char to look for
+ * char *chr;		Next character to look for, as UTF-8
+ * int len;		How many bytes that character is
  * char *patrn;		The entire search string (incl chr)
  * int dir;		Search direction
  */
-int checknext(char chr, char *patrn, int dir)
+int checknext(char *chr, int len, char *patrn, int dir)
 {						/* Check next character in search string */
 	struct line *curline;			/* current line during scan           */
 	int curoff;				/* position within current line       */
-	int buffchar;				/* character at current position      */
 	int status;				/* how well things go                 */
 
 	/* setup the local scan pointer to current "." */
@@ -278,14 +291,30 @@ int checknext(char chr, char *patrn, int dir)
 
 	if (dir > 0) {				/* If searching forward                 */
 		if (curoff == line_length(curline)) {	/* If at end of line                    */
+			if (len != 1 || chr[0] != '\n')
+				return FALSE;
 			curline = line_next(curline);	/* Skip to the next line              */
 			if (curline == curbp->b_linep)
 				return FALSE;	/* Abort if at end of buffer          */
 			curoff = 0;		/* Start at the beginning of the line */
-			buffchar = '\n';	/* And say the next char is NL        */
-		} else
-			buffchar = lgetc(curline, curoff++);	/* Get the next char         */
-		if ((status = eq(buffchar, chr)) != 0) {	/* Is it what we're looking for?      */
+			status = TRUE;
+		} else {
+			int i;
+
+			if (curoff + len > line_length(curline))
+				return FALSE;
+			status = TRUE;
+			for (i = 0; i < len; i++) {
+				if (!eq(lgetc(curline, curoff + i),
+					(unsigned char)chr[i])) {
+					status = FALSE;
+					break;
+				}
+			}
+			if (status)
+				curoff += len;
+		}
+		if (status) {
 			curwp->w_dotp = curline;	/* Yes, set the buffer's point        */
 			curwp->w_doto = curoff;	/*  to the matched character          */
 			curwp->w_flag |= WFMOVE;	/* Say that we've moved               */
@@ -371,6 +400,7 @@ int match_pat(char *patrn)
 int promptpattern(char *prompt)
 {
 	char tpat[NPAT + 20];
+	int len, i, col;
 
 	mystrscpy(tpat, prompt, sizeof(tpat));	/* copy prompt to output string */
 	mystrscat(tpat, " (", sizeof(tpat));	/* build new prompt string */
@@ -381,7 +411,17 @@ int promptpattern(char *prompt)
 	if (!executing_command_line) {
 		msg_puts(tpat);
 	}
-	return strlen(tpat);
+
+	/* the caller wants the column it ends at, not its byte count */
+	len = strlen(tpat);
+	col = 0;
+	for (i = 0; i < len;) {
+		unicode_t c;
+
+		i += utf8_to_unicode(tpat, i, len, &c);
+		col = next_column(col, c);
+	}
+	return col;
 }
 
 /*
@@ -392,6 +432,8 @@ int promptpattern(char *prompt)
  */
 static int echo_char(int c, int col)
 {
+	int width;
+
 	movecursor(term.t_nrow, col);		/* Position the cursor        */
 	if ((c < ' ') || (c == 0x7F)) {		/* Control character?           */
 		switch (c) {			/* Yes, dispatch special cases */
@@ -400,7 +442,7 @@ static int echo_char(int c, int col)
 			ttputc('N');
 			ttputc('L');
 			ttputc('>');
-			col += 3;
+			width = 4;
 			break;
 
 		case '\t':			/* Tab                        */
@@ -409,24 +451,28 @@ static int echo_char(int c, int col)
 			ttputc('A');
 			ttputc('B');
 			ttputc('>');
-			col += 4;
+			width = 5;
 			break;
 
 		case 0x7F:			/* Rubout:                    */
 			ttputc('^');		/* Output a funny looking     */
 			ttputc('?');		/*  indication of Rubout      */
-			col++;			/* Count the extra char       */
+			width = 2;
 			break;
 
 		default:			/* Vanilla control char       */
 			ttputc('^');		/* Yes, output prefix         */
 			ttputc(c + 0x40);	/* Make it "^X"               */
-			col++;			/* Count this char            */
+			width = 2;
 		}
-	} else
+	} else {
+		width = utf8_width(c);
+		if (width <= 0)
+			width = 1;
 		ttputc(c);			/* Otherwise, output raw char */
+	}
 	ttflush();				/* Flush the output           */
-	return ++col;				/* return the new column no   */
+	return col + width;			/* return the new column no   */
 }
 
 /*

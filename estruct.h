@@ -215,6 +215,7 @@ struct buffer {
 	struct line *b_dotp;			/* Link to "." struct line structure   */
 	struct line *b_markp;			/* The same as the above two,   */
 	struct line *b_linep;			/* Link to the header struct line      */
+	int b_nlines;				// text lines, or -1 when unknown
 	int b_doto;				/* Offset of "." in above struct line  */
 	int b_marko;				/* but for the "mark"           */
 	int b_mode;				/* editor mode of this buffer   */
@@ -231,7 +232,7 @@ struct buffer {
 #define	BFTRUNC	0x04				/* buffer was truncated when read */
 
 /*	mode flags	*/
-#define	NUMMODES	9			/* # of defined modes           */
+#define	NUMMODES	10			/* # of defined modes           */
 
 #define	MDWRAP	0x0001				/* word wrap                    */
 #define	MDCMOD	0x0002				/* C indentation and fence match */
@@ -245,8 +246,9 @@ struct buffer {
  * 0x0100 is the "utf-8" mode's, and has no name here because nothing
  * reads it - commit 12e4647 ("Remove the old utf8_mode thing.") took
  * MDUTF8 away and left the mode in modename[], where emacs.rc still
- * turns it on from $LANG.  A new mode starts at 0x0200.
+ * turns it on from $LANG.
  */
+#define MDHILITE 0x0200				/* syntax coloring              */
 
 /*
  * The starting position of a region, and the size of the region in

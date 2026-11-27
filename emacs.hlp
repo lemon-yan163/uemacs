@@ -61,6 +61,7 @@ WRAP   :: Automatic carriage return     ^ $  Beginning and end of line
 VIEW   :: View only, don't change       .    Any character   \c   Character c
 CMODE  :: C program indenting           c*   Any number of character c
 EXACT  :: Match case in search          [ ]  Character class
+HILITE :: Syntax coloring
 -------------------------------------------------------------------------------
 =>                      KEYS AND COMMANDS
 Bind to key ........... Meta  K         Help .................. Meta  ?
@@ -88,6 +89,7 @@ Case word capitalize .. Meta  C         Trim line .............   ^X ^T
 Set fill column .......   ^X  F         Entab line ............   ^X ^E
 Fill paragraph ........ Meta  Q         Change screen size .... Meta ^D
 Justify paragraph ..... Meta  J         Change screen width ... Meta ^T
+Toggle line numbers ...   ^X  L
 -------------------------------------------------------------------------------
 =>                      WINDOW COMMANDS
 Split current window ..   ^X  2         Next window ...........   ^X  O

@@ -48,7 +48,8 @@ void ttopen(void)
 	ntermios = otermios;
 
 	/* raw CR/NL etc input handling, but keep ISTRIP if we're on a 7-bit line */
-	ntermios.c_iflag &= ~(IGNBRK | BRKINT | IGNPAR | PARMRK | INPCK | INLCR | IGNCR | ICRNL);
+	ntermios.c_iflag &= ~(IGNBRK | BRKINT | IGNPAR | PARMRK | INPCK | INLCR | IGNCR | ICRNL |
+			      IXON | IXOFF | IXANY);
 
 	/* raw CR/NR etc output handling */
 	ntermios.c_oflag &= ~(OPOST | ONLCR | OLCUC | OCRNL | ONOCR | ONLRET);
@@ -218,21 +219,21 @@ int ttgetc(void)
 		goto done;
 
 	/*
-	 * Lazy. We don't bother calculating the exact
-	 * expected length. We want at least two characters
-	 * for the special character case (ESC+[) and for
-	 * the normal short UTF8 sequence that starts with
-	 * the 110xxxxx pattern.
-	 *
-	 * But if we have any of the other patterns, just
-	 * try to get more characters. At worst, that will
-	 * just result in a barely perceptible 0.1 second
-	 * delay for some *very* unusual utf8 character
-	 * input.
+	 * Work out how many bytes this character should have.  Using a
+	 * flat six for every non-ASCII byte meant a complete three-byte
+	 * Chinese character still went through the 0.1 second wait for
+	 * two bytes that were never coming.
 	 */
-	expected = 2;
-	if ((c & 0xe0) == 0xe0)
-		expected = 6;
+	if (c == 27)
+		expected = 2;			/* ESC and a possible '[' */
+	else if ((c & 0xe0) == 0xc0)
+		expected = 2;
+	else if ((c & 0xf0) == 0xe0)
+		expected = 3;
+	else if ((c & 0xf8) == 0xf0)
+		expected = 4;
+	else
+		expected = 1;			/* invalid lead byte */
 
 	/* Special character - try to re-fill the buffer */
 	if (count < expected)

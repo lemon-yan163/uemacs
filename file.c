@@ -16,6 +16,7 @@
 #include "efunc.h"
 #include "line.h"
 #include "util.h"
+#include "highlight.h"
 
 /* Max number of lines from one file. */
 #define	MAXNLINE 10000000
@@ -251,6 +252,21 @@ int readin(char *fname, int lockfl)
 	bp->b_flag &= ~(BFINVS | BFCHG);
 	mystrscpy(bp->b_fname, fname, NFILEN);
 
+	/*
+	 * C and its relatives get the brace matching and the indentation
+	 * that goes with it, and the languages the highlighter knows get
+	 * the coloring.  A file the user has already put into a mode
+	 * keeps it; plain text is left alone.
+	 */
+	{
+		int mode = highlight_mode(bp->b_fname);
+
+		if (mode == HL_MODE_C)
+			bp->b_mode |= MDCMOD | MDHILITE;
+		else if (mode == HL_MODE_PYTHON || mode == HL_MODE_SHELL)
+			bp->b_mode |= MDHILITE;
+	}
+
 	/* let a user macro get hold of things...if he wants */
 	execute(META | SPEC | 'R', FALSE, 1);
 
@@ -284,6 +300,7 @@ int readin(char *fname, int lockfl)
 			lputc(lp1, i, file_line[i]);
 		++nline;
 	}
+	bp->b_nlines = -1;
 	file_close();				/* Ignore errors.       */
 	strcpy(mesg, "(");
 	if (s == FIOERR) {
@@ -345,6 +362,18 @@ void makename(char *bname, char *fname)
 	cp2 = &bname[0];
 	while (cp2 != &bname[NBUFN - 1] && *cp1 != 0 && *cp1 != ';')
 		*cp2++ = *cp1++;
+
+	/*
+	 * If the name did not fit, do not leave half a UTF-8 sequence at
+	 * the end of it.
+	 */
+	if (cp2 > bname && *cp1 && ((unsigned char)*cp1 & 0xc0) == 0x80) {
+		int start = cp2 - bname - 1;
+
+		while (start > 0 && ((unsigned char)bname[start] & 0xc0) == 0x80)
+			start--;
+		cp2 = bname + start;
+	}
 	*cp2 = 0;
 }
 
@@ -385,6 +414,7 @@ int cmd_write_file(int f, int n)
 {
 	struct window *wp;
 	int s;
+	int oldmode;
 	char fname[NFILEN];
 
 	if (restflag)				/* don't allow this command if restricted */
@@ -392,13 +422,33 @@ int cmd_write_file(int f, int n)
 	if ((s = ask_string("Write file: ", fname, NFILEN)) != TRUE)
 		return s;
 	if ((s = writeout(fname)) == TRUE) {
+		oldmode = curbp->b_mode;
 		strcpy(curbp->b_fname, fname);
 		record_fstate(curbp, fname);	/* This is our file now */
+
+		/*
+		 * Saving an unnamed buffer as something recognisable
+		 * should immediately give it the modes that opening the
+		 * same file would have given it.
+		 */
+		{
+			int mode = highlight_mode(fname);
+
+			if (mode == HL_MODE_C)
+				curbp->b_mode |= MDCMOD | MDHILITE;
+			else if (mode == HL_MODE_PYTHON ||
+				 mode == HL_MODE_SHELL)
+				curbp->b_mode |= MDHILITE;
+		}
+
 		curbp->b_flag &= ~BFCHG;
 		wp = window_head;		/* Update mode lines.   */
 		while (wp != NULL) {
-			if (wp->w_bufp == curbp)
+			if (wp->w_bufp == curbp) {
 				wp->w_flag |= WFMODE;
+				if (curbp->b_mode != oldmode)
+					wp->w_flag |= WFHARD;
+			}
 			wp = wp->w_wndp;
 		}
 	}
@@ -574,6 +624,8 @@ int insert_file(char *fname)
 			lputc(lp1, i, file_line[i]);
 		++nline;
 	}
+	if (bp->b_nlines >= 0)
+		bp->b_nlines += nline;
 	file_close();				/* Ignore errors.       */
 	curwp->w_markp = line_next(curwp->w_markp);
 	strcpy(mesg, "(");

@@ -50,6 +50,7 @@ extern volatile sig_atomic_t chg_width, chg_height;
 extern int shown_row;				/* where the terminal is actually showing it */
 extern int shown_col;				/* and its column, so a move can be skipped */
 extern int left_column;				/* leftmost column shown of a sideways-scrolled line */
+extern int line_numbers;			/* show line numbers in a left gutter */
 extern int meta_char;				/* current meta character */
 extern int ctlx_char;				/* current control-X prefix character */
 extern int repeat_key;				/* current universal repeat key */

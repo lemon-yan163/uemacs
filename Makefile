@@ -15,14 +15,14 @@ export E Q
 PROGRAM=em
 
 SRC=	basic.c bind.c buffer.c display.c eval.c exec.c file.c fileio.c \
-	globals.c input.c isearch.c line.c lock.c main.c names.c \
+	globals.c highlight.c input.c isearch.c line.c lock.c main.c names.c \
 	posix.c random.c region.c search.c spawn.c spell.c tcap.c \
 	usage.c utf8.c version.c window.c word.c wrapper.c
 
 OBJ=	$(SRC:.c=.o)
 
-HDR=	ebind.h efunc.h epath.h estruct.h evar.h globals.h line.h usage.h \
-	utf8.h util.h version.h wrapper.h
+HDR=	ebind.h efunc.h epath.h estruct.h evar.h globals.h highlight.h \
+	line.h usage.h utf8.h util.h version.h wrapper.h
 
 CC=gcc
 WARNINGS=-Wall -Wstrict-prototypes
@@ -31,8 +31,16 @@ DEFINES=-DPOSIX -D_GNU_SOURCE
 CFLAGS=-O2 $(WARNINGS)
 
 LIBS=ncurses
-BINDIR=$(HOME)/bin
-LIBDIR=$(HOME)/lib
+PREFIX ?= /usr/local
+BINDIR = $(PREFIX)/bin
+LIBDIR = $(PREFIX)/lib
+
+# "make install" installs into the system; "sudo make install" works too.
+ifeq ($(DESTDIR),)
+SUDO := $(shell test "$$(id -u)" -eq 0 || echo sudo)
+else
+SUDO :=
+endif
 
 # The spell checking is hunspell, and it is the only optional part of
 # this.  HUNSPELL=0 - or anything that is not 1 - builds an editor that
@@ -88,8 +96,7 @@ clean:
 	$(Q) rm -f $(PROGRAM) core *.o .build-flags
 
 install: $(PROGRAM)
-	install em ${BINDIR}
-	cp emacs.hlp ${LIBDIR}
-	cp emacs.rc ${HOME}/.emacsrc
-	chmod 755 ${BINDIR}/em
-	chmod 644 ${LIBDIR}/emacs.hlp ${HOME}/.emacsrc
+	$(SUDO) install -d $(DESTDIR)${BINDIR} $(DESTDIR)${LIBDIR}
+	$(SUDO) install -m 755 em $(DESTDIR)${BINDIR}
+	$(SUDO) install -m 644 emacs.hlp $(DESTDIR)${LIBDIR}
+	$(SUDO) install -m 644 emacs.rc $(DESTDIR)${LIBDIR}/.emacsrc

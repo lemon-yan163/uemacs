@@ -24,7 +24,7 @@
 
 #define	MARGIN	8
 #define	SCRSIZ	64
-#define	NPAUSE	2				/* Pause in 0.1 seconds */
+#define	NPAUSE	0				/* Pause in 0.1 seconds */
 #define BEL     0x07
 #define ESC     0x1B
 
@@ -40,9 +40,12 @@ static void putpad(char *str);
 void tcapopen(void);
 void tcapclose(void);
 
-#define TCAPSLEN 315
+#define TCAPSLEN 1024
 static char tcapbuf[TCAPSLEN];
 static char *UP, PC, *CM, *CE, *CL, *SO, *SE;
+static char *AF, *OP;
+static char *VI, *VE;
+static int colors;
 
 static char *TI, *TE;
 
@@ -93,6 +96,10 @@ void tcapopen(void)
 	}
 	term.t_mrow = MAXROW;
 	term.t_mcol = MAXCOL;
+	if (term.t_nrow > MAXROW - 1)
+		term.t_nrow = MAXROW - 1;
+	if (term.t_ncol > MAXCOL)
+		term.t_ncol = MAXCOL;
 	p = tcapbuf;
 	t = tgetstr("pc", &p);
 	if (t)
@@ -109,6 +116,10 @@ void tcapopen(void)
 	if (SO != NULL)
 		can_reverse_video = TRUE;
 
+	AF = tgetstr("AF", &p);			/* set foreground color */
+	OP = tgetstr("op", &p);			/* and back to the default */
+	colors = tgetnum("Co");
+
 	if (tgetnum("sg") > 0) {		/* can reverse be used? P.K. */
 		can_reverse_video = FALSE;
 		SE = NULL;
@@ -116,6 +127,8 @@ void tcapopen(void)
 	}
 	TI = tgetstr("ti", &p);			/* terminal init and exit */
 	TE = tgetstr("te", &p);
+	VI = tgetstr("vi", &p);			/* cursor invisible */
+	VE = tgetstr("ve", &p);			/* and normal again */
 
 	if (CL == NULL || CM == NULL || UP == NULL) {
 		puts("Incomplete termcap entry\n");
@@ -134,6 +147,7 @@ void tcapopen(void)
 
 void tcapclose(void)
 {
+	tcapcolor(0);
 	putpad(tgoto(CM, 0, term.t_nrow));
 	putpad(TE);
 	ttflush();
@@ -182,6 +196,63 @@ void tcaprev(int state)
 			putpad(SO);
 	} else if (SE != NULL)
 		putpad(SE);
+}
+
+/*
+ * Change the foreground color.  Zero means what the terminal considers
+ * normal; anything else is one of its color numbers.  Terminals without
+ * colors, or without the capability strings, simply do nothing.
+ */
+void tcapcolor(int color)
+{
+	if (!AF || colors <= 0)
+		return;
+
+	if (color <= 0) {
+		if (OP)
+			putpad(OP);
+		return;
+	}
+
+	/*
+	 * Some of the Vim colors are 256-color palette entries.  On a
+	 * terminal without that many colors, fall back to the nearest
+	 * bright ANSI color.
+	 */
+	if (colors < 256) {
+		switch (color) {
+		case 81:			/* PreProc: light blue */
+			color = 14;
+			break;
+		case 121:			/* Type: light green */
+			color = 10;
+			break;
+		case 224:			/* Special: light pink */
+			color = 13;
+			break;
+		}
+	}
+
+	/* A terminal with only eight colors has no bright variants. */
+	if (color >= 8 && colors <= 8)
+		color -= 8;
+	if (color >= colors)
+		color = colors - 1;
+	putpad(tparm(AF, color));
+}
+
+/*
+ * Hide or show the hardware cursor.  A full repaint walks the cursor
+ * down the screen and back again; without this, that trip is visible.
+ */
+void tcapcursor(int show)
+{
+	if (!VI || !VE)
+		return;
+	if (show)
+		putpad(VE);
+	else
+		putpad(VI);
 }
 
 void tcapbeep(void)

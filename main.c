@@ -52,6 +52,7 @@
  */
 
 #include <stdio.h>
+#include <locale.h>
 
 /* Make global definitions not external. */
 #define	maindef
@@ -99,6 +100,14 @@ int main(int argc, char **argv)
 	int saveflag;				/* temp store for lastflag */
 	int errflag;				/* C error processing? */
 	char bname[NBUFN];			/* buffer name of file to read */
+
+	/*
+	 * wcwidth() needs the character type locale, or every Chinese
+	 * character comes back as one column wide.  C.UTF-8 is a fallback
+	 * for the common case of an unset LANG.
+	 */
+	if (!setlocale(LC_CTYPE, ""))
+		setlocale(LC_CTYPE, "C.UTF-8");
 
 	spell_init();
 
@@ -453,6 +462,8 @@ int execute(int c, int f, int n)
 		/* do the appropriate insertion */
 		if (c == '}' && (curbp->b_mode & MDCMOD) != 0)
 			status = insbrace(n, c);
+		else if (c == '{' && (curbp->b_mode & MDCMOD) != 0)
+			status = insopenbrace(n, c);
 		else if (c == '#' && (curbp->b_mode & MDCMOD) != 0)
 			status = inspound();
 		else

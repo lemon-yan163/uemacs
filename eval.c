@@ -247,8 +247,14 @@ char *environment_variable(char *vname)
 	case EVLASTKEY:
 		return itoa(last_key);
 	case EVCURCHAR:
-		return (curwp->w_dotp->l_used ==
-			curwp->w_doto ? itoa('\n') : itoa(lgetc(curwp->w_dotp, curwp->w_doto)));
+		if (curwp->w_doto == line_length(curwp->w_dotp))
+			return itoa('\n');
+		else {
+			unicode_t c;
+
+			char_at_dot(&c);
+			return itoa(c);
+		}
 	case EVDISCMD:
 		return truth_text(display_commands);
 	case EVVERSION:
@@ -571,6 +577,7 @@ int svar(struct variable_description *var, char *value)
 			tabmask = atoi(value) - 1;
 			if (tabmask != 0x07 && tabmask != 0x03)
 				tabmask = 0x07;
+			tabsize = tabmask + 1;
 			curwp->w_flag |= WFHARD;
 			break;
 		case EVOVERLAP:

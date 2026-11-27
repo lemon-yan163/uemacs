@@ -174,6 +174,7 @@ struct name_bind names[] = {
 	{ "universal-argument", cmd_universal_argument },
 	{ "unmark-buffer", cmd_unmark_buffer },
 	{ "update-screen", cmd_update_screen },
+	{ "toggle-line-numbers", cmd_toggle_line_numbers },
 	{ "view-file", cmd_view_file },
 	{ "wrap-word", cmd_wrap_word },
 	{ "write-file", cmd_write_file },

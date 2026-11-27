@@ -13,6 +13,7 @@
 #include "globals.h"
 #include "efunc.h"
 #include "wrapper.h"
+#include "utf8.h"
 
 /*
  * Ask a yes or no question in the message line. Return either TRUE, FALSE, or
@@ -378,6 +379,64 @@ int getcmd(void)
 	return c;
 }
 
+/*
+ * Echo one character on the command line, counting the columns the
+ * terminal will use for it.
+ */
+static void echo_char(unicode_t c)
+{
+	if (c < ' ' && c != '\n') {
+		outstring("^");
+		++shown_col;
+		c ^= 0x40;
+	}
+
+	if (c != '\n') {
+		int width;
+
+		if (display_input)
+			ttputc(c);
+		width = utf8_width(c);
+		if (width <= 0)
+			width = 1;
+		shown_col += width;
+	} else {
+		outstring("<NL>");
+		shown_col += 4;
+	}
+}
+
+/*
+ * Erase the last character in a prompt, which is a whole UTF-8 sequence
+ * rather than the last byte of one.  Returns the new end of the string.
+ */
+static int erase_last_char(char *buf, int cpos)
+{
+	int start = cpos - 1;
+	unicode_t c;
+	int width;
+
+	while (start > 0 && !is_beginning_utf8((unsigned char)buf[start]))
+		start--;
+
+	utf8_to_unicode(buf, start, cpos, &c);
+	if (c == '\n')
+		width = 4;			/* echoed as <NL> */
+	else if (c < ' ')
+		width = 2;			/* echoed as ^X */
+	else {
+		width = utf8_width(c);
+		if (width <= 0)
+			width = 1;
+	}
+
+	while (width-- > 0) {
+		outstring("\b \b");
+		--shown_col;
+	}
+	return start;
+}
+
 /*	A more generalized prompt/reply function allowing the caller
 	to specify the proper terminator. If the terminator is not
 	a return ('\n') it will echo as "<NL>"
@@ -441,57 +500,26 @@ int getstring(char *prompt, char *buf, int nbuf, int eolchar)
 		} else if ((c == 0x7F || c == 0x08) && quotef == FALSE) {
 			/* rubout/erase */
 			if (cpos != 0) {
-				outstring("\b \b");
-				--shown_col;
-
-				if (buf[--cpos] < 0x20) {
-					outstring("\b \b");
-					--shown_col;
-				}
-				if (buf[cpos] == '\n') {
-					outstring("\b\b  \b\b");
-					shown_col -= 2;
-				}
-
+				cpos = erase_last_char(buf, cpos);
 				ttflush();
 			}
 
 		} else if (c == 0x15 && quotef == FALSE) {
 			/* C-U, kill */
-			while (cpos != 0) {
-				outstring("\b \b");
-				--shown_col;
-
-				if (buf[--cpos] < 0x20) {
-					outstring("\b \b");
-					--shown_col;
-				}
-				if (buf[cpos] == '\n') {
-					outstring("\b\b  \b\b");
-					shown_col -= 2;
-				}
-			}
+			while (cpos != 0)
+				cpos = erase_last_char(buf, cpos);
 			ttflush();
 
 		} else if ((c == 0x09 || c == ' ') && quotef == FALSE && ffile) {
 			/* TAB, complete file name */
 			char ffbuf[255];
 			int n, iswild = 0;
+			int status;
 
 			didtry = 1;
 			ocpos = cpos;
 			while (cpos != 0) {
-				outstring("\b \b");
-				--shown_col;
-
-				if (buf[--cpos] < 0x20) {
-					outstring("\b \b");
-					--shown_col;
-				}
-				if (buf[cpos] == '\n') {
-					outstring("\b\b  \b\b");
-					shown_col -= 2;
-				}
+				cpos = erase_last_char(buf, cpos);
 				if (buf[cpos] == '*' || buf[cpos] == '?')
 					iswild = 1;
 			}
@@ -509,7 +537,8 @@ int getstring(char *prompt, char *buf, int nbuf, int eolchar)
 				xmkstemp(tmp);
 				strcat(ffbuf, tmp);
 				strcat(ffbuf, " 2>&1");
-				system(ffbuf);
+				status = system(ffbuf);
+				(void)status;
 				tmpf = fopen(tmp, "r");
 				nskip = 0;
 			}
@@ -531,22 +560,11 @@ int getstring(char *prompt, char *buf, int nbuf, int eolchar)
 			if (c == '*')
 				tcapbeep();
 
-			for (n = 0; n < cpos; n++) {
-				c = buf[n];
-				if ((c < ' ') && (c != '\n')) {
-					outstring("^");
-					++shown_col;
-					c ^= 0x40;
-				}
+			for (n = 0; n < cpos;) {
+				unicode_t u;
 
-				if (c != '\n') {
-					if (display_input)
-						ttputc(c);
-				} else {	/* put out <NL> for <ret> */
-					outstring("<NL>");
-					shown_col += 3;
-				}
-				++shown_col;
+				n += utf8_to_unicode(buf, n, cpos, &u);
+				echo_char(u);
 			}
 			ttflush();
 			rewind(tmpf);
@@ -555,24 +573,15 @@ int getstring(char *prompt, char *buf, int nbuf, int eolchar)
 		} else if ((c == quote_char || c == 0x16) && quotef == FALSE) {
 			quotef = TRUE;
 		} else {
+			char utf8[6];
+			int bytes;
+
 			quotef = FALSE;
-			if (cpos < nbuf - 1) {
-				buf[cpos++] = c;
-
-				if ((c < ' ') && (c != '\n')) {
-					outstring("^");
-					++shown_col;
-					c ^= 0x40;
-				}
-
-				if (c != '\n') {
-					if (display_input)
-						ttputc(c);
-				} else {	/* put out <NL> for <ret> */
-					outstring("<NL>");
-					shown_col += 3;
-				}
-				++shown_col;
+			bytes = unicode_to_utf8(c, utf8);
+			if (cpos + bytes < nbuf) {
+				memcpy(buf + cpos, utf8, bytes);
+				cpos += bytes;
+				echo_char(c);
 				ttflush();
 			}
 		}

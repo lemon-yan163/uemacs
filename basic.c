@@ -115,6 +115,8 @@ int cmd_forward_character(int f, int n)
 			do {
 				unsigned char c;
 				curwp->w_doto++;
+				if (curwp->w_doto >= len)
+					break;
 				c = lgetc(curwp->w_dotp, curwp->w_doto);
 				if (is_beginning_utf8(c))
 					break;

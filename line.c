@@ -105,6 +105,8 @@ void buffer_changed(int flag)
 
 	if (curbp->b_nwnd != 1)			/* Ensure hard.     */
 		flag = WFHARD;
+	if (flag & WFHARD)
+		curbp->b_nlines = -1;
 	if ((curbp->b_flag & BFCHG) == 0) {	/* First change, so     */
 		flag |= WFMODE;			/* update mode lines.   */
 		curbp->b_flag |= BFCHG;
@@ -136,19 +138,31 @@ int cmd_insert_space(int f, int n)
 int insert_string(char *instr)
 {
 	int status = TRUE;
-	char tmpc;
+	int len, i = 0;
 
-	if (instr != NULL)
-		while ((tmpc = *instr) && status == TRUE) {
-			status = (tmpc == '\n' ? insert_newline() : insert_char(1, tmpc));
+	if (!instr)
+		return status;
 
-			/* Insertion error? */
-			if (status != TRUE) {
-				msg_printf("%%Out of memory while inserting");
-				break;
-			}
-			instr++;
+	len = strlen(instr);
+	while (i < len && status == TRUE) {
+		unicode_t c;
+		int bytes;
+
+		if (instr[i] == '\n') {
+			status = insert_newline();
+			i++;
+		} else {
+			bytes = utf8_to_unicode(instr, i, len, &c);
+			status = insert_char(1, c);
+			i += bytes;
 		}
+
+		/* Insertion error? */
+		if (status != TRUE) {
+			msg_printf("%%Out of memory while inserting");
+			break;
+		}
+	}
 	return status;
 }
 
@@ -187,6 +201,8 @@ static int insert_byte(int n, int c)
 		lp1->l_bp = lp2;
 		lp2->l_bp = lp3;
 		memset(lp2->l_text, c, n);
+		if (curbp->b_nlines >= 0)
+			curbp->b_nlines++;
 		curwp->w_dotp = lp2;
 		curwp->w_doto = n;
 		return TRUE;
@@ -265,19 +281,30 @@ int overwrite_char(int c)
 int overwrite_string(char *ostr)
 {
 	int status = TRUE;
-	char tmpc;
+	int len, i = 0;
 
-	if (ostr != NULL)
-		while ((tmpc = *ostr) && status == TRUE) {
-			status = (tmpc == '\n' ? insert_newline() : overwrite_char(tmpc));
+	if (!ostr)
+		return status;
 
-			/* Insertion error? */
-			if (status != TRUE) {
-				msg_printf("%%Out of memory while overwriting");
-				break;
-			}
-			ostr++;
+	len = strlen(ostr);
+	while (i < len && status == TRUE) {
+		unicode_t c;
+		int bytes;
+
+		if (ostr[i] == '\n') {
+			status = insert_newline();
+			i++;
+		} else {
+			bytes = utf8_to_unicode(ostr, i, len, &c);
+			status = overwrite_char(c);
+			i += bytes;
 		}
+
+		if (status != TRUE) {
+			msg_printf("%%Out of memory while overwriting");
+			break;
+		}
+	}
 	return status;
 }
 

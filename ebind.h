@@ -82,6 +82,7 @@ struct key_tab keytab[NBINDS] = {
 	{ CTLX | 'E', cmd_execute_macro },
 	{ CTLX | 'F', cmd_set_fill_column },
 	{ CTLX | 'K', cmd_delete_buffer },
+	{ CTLX | 'L', cmd_toggle_line_numbers },
 	{ CTLX | 'M', cmd_add_mode },
 	{ CTLX | 'N', cmd_change_file_name },
 	{ CTLX | 'O', cmd_next_window },

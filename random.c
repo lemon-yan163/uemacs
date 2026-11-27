@@ -14,8 +14,9 @@
 #include "line.h"
 #include "utf8.h"
 #include "util.h"
+#include "highlight.h"
 
-int tabsize;					/* Tab size (0: use real tabs) */
+int tabsize = 4;				/* Tab size (0: use real tabs) */
 
 /*
  * Set fill column to n.
@@ -41,7 +42,7 @@ int cmd_buffer_position(int f, int n)
 	int numlines;				/* # of lines in file */
 	long predchars;				/* # chars preceding point */
 	int predlines;				/* # lines preceding point */
-	int curchar;				/* character under cursor */
+	unicode_t curchar;			/* character under cursor */
 	int ratio;
 	int col;
 	int savepos;				/* temp save for current offset */
@@ -64,7 +65,8 @@ int cmd_buffer_position(int f, int n)
 			if ((curwp->w_doto) == line_length(lp))
 				curchar = '\n';
 			else
-				curchar = lgetc(lp, curwp->w_doto);
+				utf8_to_unicode(lp->l_text, curwp->w_doto,
+						line_length(lp), &curchar);
 		}
 		/* on to the next line */
 		++numlines;
@@ -188,25 +190,77 @@ int setccol(int pos)
  * work. This fixes up a very common typo with a single stroke. Normally bound
  * to "C-T". This always works within a line, so "WFEDIT" is good enough.
  */
+/*
+ * The ends of the character before or after an offset.  A byte in the
+ * middle of a UTF-8 sequence is never a position the cursor sits on, but
+ * the helpers still walk to a sequence boundary so a swapped pair cannot
+ * leave half a character behind.
+ */
+static int char_start(struct line *lp, int pos)
+{
+	if (pos <= 0)
+		return 0;
+	pos--;
+	while (pos > 0 && !is_beginning_utf8(lgetc(lp, pos)))
+		pos--;
+	return pos;
+}
+
+static int char_end(struct line *lp, int pos)
+{
+	int len = line_length(lp);
+
+	if (pos >= len)
+		return len;
+	pos++;
+	while (pos < len && !is_beginning_utf8(lgetc(lp, pos)))
+		pos++;
+	return pos;
+}
+
+/*
+ * Transpose the two characters around dot, which are not necessarily one
+ * byte each.
+ */
 int cmd_transpose_characters(int f, int n)
 {
 	struct line *dotp;
-	int doto;
-	int cl;
-	int cr;
+	int len;
+	int left, right, right_end;
+	bool at_eol;
+	char *tmp;
 
 	if (curbp->b_mode & MDVIEW)		/* don't allow this command if      */
 		return readonly_error();		/* we are in read only mode     */
 	dotp = curwp->w_dotp;
-	doto = curwp->w_doto;
-	if (doto == line_length(dotp) && --doto < 0)
+	len = line_length(dotp);
+	if (len == 0)
 		return FALSE;
-	cr = lgetc(dotp, doto);
-	if (--doto < 0)
+
+	at_eol = curwp->w_doto >= len;
+	right = curwp->w_doto;
+	if (right >= len)
+		right = char_start(dotp, len);
+	if (right == 0)
 		return FALSE;
-	cl = lgetc(dotp, doto);
-	lputc(dotp, doto + 0, cr);
-	lputc(dotp, doto + 1, cl);
+
+	left = char_start(dotp, right);
+	right_end = char_end(dotp, right);
+	if (left == right)
+		return FALSE;
+
+	tmp = malloc(len);
+	if (!tmp)
+		return FALSE;
+
+	memcpy(tmp, dotp->l_text, left);
+	memcpy(tmp + left, dotp->l_text + right, right_end - right);
+	memcpy(tmp + left + right_end - right, dotp->l_text + left, right - left);
+	memcpy(tmp + right_end, dotp->l_text + right_end, len - right_end);
+	memcpy(dotp->l_text, tmp, len);
+	free(tmp);
+
+	curwp->w_doto = at_eol ? right_end : left + right_end - right;
 	buffer_changed(WFEDIT);
 	return TRUE;
 }
@@ -472,29 +526,164 @@ int cmd_newline(int f, int n)
 	return TRUE;
 }
 
+/*
+ * The indentation column of a line, or -1 if the line is blank.
+ */
+static int line_indent(struct line *lp)
+{
+	int col = 0;
+
+	for (int i = 0; i < line_length(lp); i++) {
+		int c = lgetc(lp, i);
+
+		if (c == ' ')
+			col++;
+		else if (c == '\t')
+			col = (col | tabmask) + 1;
+		else
+			return col;
+	}
+	return -1;
+}
+
+static int line_last_char(struct line *lp)
+{
+	int i = line_length(lp);
+
+	while (i > 0) {
+		int c = lgetc(lp, --i);
+
+		if (c != ' ' && c != '\t')
+			return c;
+	}
+	return '\n';
+}
+
+/*
+ * A '{' typed on a line that only has indentation: if that indentation
+ * was just added for a block header, put the opening brace back at the
+ * header's own indentation.
+ */
+int insopenbrace(int n, int c)
+{
+	struct line *prev;
+	int cur, prev_col, i;
+
+	for (i = 0; i < line_length(curwp->w_dotp); i++) {
+		int ch = lgetc(curwp->w_dotp, i);
+
+		if (ch != ' ' && ch != '\t')
+			return insert_char(n, c);
+	}
+
+	cur = getccol(FALSE);
+	prev = line_prev(curwp->w_dotp);
+	while (prev != curbp->b_linep && line_indent(prev) < 0)
+		prev = line_prev(prev);
+	if (prev == curbp->b_linep)
+		return insert_char(n, c);
+
+	prev_col = line_indent(prev);
+	if (line_last_char(prev) == '{' ||
+	    cur != prev_col + tabmask + 1)
+		return insert_char(n, c);
+
+	curwp->w_doto = 0;
+	while (curwp->w_doto < line_length(curwp->w_dotp)) {
+		int ch = lgetc(curwp->w_dotp, curwp->w_doto);
+
+		if (ch != ' ' && ch != '\t')
+			break;
+		delete_bytes(1, FALSE);
+	}
+	insert_char(prev_col, ' ');
+	return insert_char(n, c);
+}
+
+/*
+ * Does this line look like the header of a type or control block: a type
+ * or control word followed by parentheses?
+ */
+static bool header_line(char *text, int end)
+{
+	static const char *const heads[] = {
+		"auto", "bool", "char", "const", "double", "enum", "extern",
+		"float", "for", "if", "inline", "int", "long", "register",
+		"restrict", "short", "signed", "static", "struct", "switch",
+		"typedef", "union", "unsigned", "void", "volatile", "while",
+		"else", "size_t", "ssize_t", "catch",
+	};
+	int s = 0, e, p, i;
+
+	while (s < end && (text[s] == ' ' || text[s] == '\t'))
+		s++;
+	e = s;
+	while (e < end && (text[e] == '_' ||
+			   (text[e] >= 'a' && text[e] <= 'z') ||
+			   (text[e] >= 'A' && text[e] <= 'Z') ||
+			   (text[e] >= '0' && text[e] <= '9')))
+		e++;
+	if (e == s)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(heads); i++)
+		if ((int)strlen(heads[i]) == e - s &&
+		    !strncmp(text + s, heads[i], e - s))
+			break;
+	if (i == ARRAY_SIZE(heads))
+		return false;
+
+	p = end;
+	while (p > s && (text[p - 1] == ' ' || text[p - 1] == '\t'))
+		p--;
+	return p > s && text[p - 1] == ')';
+}
+
 int cinsert(void)
 {						/* insert a newline and indentation for C */
 	char *cptr;				/* string pointer into text to copy */
-	int tptr;				/* index to scan into line */
-	int bracef;				/* was there a brace at the end of line? */
-	int i;
+	int end;				/* offset of the dot */
+	int p;					/* last non-blank before the dot */
+	bool bracef;				/* was there a brace at the end of line? */
+	bool parenf;				/* a control header ended in ')'? */
+	bool pair;				/* are we between an empty pair? */
 	char ichar[NSTRING];			/* buffer to hold indent of last line */
 
 	/* grab a pointer to text to copy indentation from */
 	cptr = &curwp->w_dotp->l_text[0];
 
-	/* check for a brace */
-	tptr = curwp->w_doto - 1;
-	bracef = (cptr[tptr] == '{');
+	/* check for a brace, ignoring trailing blanks */
+	end = curwp->w_doto;
+	p = end;
+	while (p > 0 && (cptr[p - 1] == ' ' || cptr[p - 1] == '\t'))
+		p--;
+	bracef = (p > 0 && cptr[p - 1] == '{');
+	parenf = header_line(cptr, end);
+	pair = bracef && end < line_length(curwp->w_dotp) &&
+	       lgetc(curwp->w_dotp, end) == '}';
 
-	/* save the indent of the previous line */
-	i = 0;
-	while ((i < tptr) && (cptr[i] == ' ' || cptr[i] == '\t')
-	       && (i < NSTRING - 1)) {
-		ichar[i] = cptr[i];
-		++i;
+	/* save the indent of the previous line, as spaces */
+	{
+		int src = 0;
+		int dst = 0;
+		int col = 0;
+		int ts = tabsize > 0 ? tabsize : tabmask + 1;
+
+		while (src < end && dst < NSTRING - 1 &&
+		       (cptr[src] == ' ' || cptr[src] == '\t')) {
+			if (cptr[src] == ' ') {
+				ichar[dst++] = ' ';
+				col++;
+			} else {
+				do {
+					ichar[dst++] = ' ';
+					col++;
+				} while (col % ts && dst < NSTRING - 1);
+			}
+			src++;
+		}
+		ichar[dst] = 0;			/* terminate it */
 	}
-	ichar[i] = 0;				/* terminate it */
 
 	/* put in the newline */
 	if (insert_newline() == FALSE)
@@ -503,11 +692,73 @@ int cinsert(void)
 	/* and the saved indentation */
 	insert_string(ichar);
 
-	/* and one more tab for a brace */
-	if (bracef)
+	/*
+	 * One more level for a brace or a control header, except when we
+	 * are between an empty pair.  There the other brace stays at the
+	 * current indentation, and the user moves to the opening brace
+	 * and presses Enter when they want the body indented.
+	 */
+	if ((bracef || parenf) && !pair)
 		cmd_handle_tab(FALSE, 1);
 
 	return TRUE;
+}
+
+/*
+ * The line holding the '{' that belongs to a '}' at this position.
+ *
+ * The old scanner just counted braces, so a brace in a comment or a
+ * string could steal the match and leave the closing brace at the wrong
+ * indentation.  This walks forward from the start of the buffer with the
+ * same lexer the display uses, and only counts braces that are really
+ * code.
+ */
+static struct line *matching_open_brace(struct line *dotp, int doto)
+{
+	struct line *stack[256];
+	unsigned char *classes = NULL;
+	int depth = 0;
+	int cap = 0;
+	struct highlight hl;
+	struct line *lp;
+
+	highlight_reset(&hl, HL_MODE_C);
+	for (lp = line_next(curbp->b_linep); lp != curbp->b_linep;
+	     lp = line_next(lp)) {
+		int len = line_length(lp);
+		int limit = (lp == dotp) ? doto : len;
+		int i;
+
+		if (len > cap) {
+			unsigned char *new = realloc(classes, len);
+
+			if (!new) {
+				free(classes);
+				return NULL;
+			}
+			classes = new;
+			cap = len;
+		}
+		highlight_line(lp->l_text, len, &hl, classes);
+
+		for (i = 0; i < limit; i++) {
+			if (classes[i] != HL_NORMAL)
+				continue;
+			if (lp->l_text[i] == '{') {
+				if (depth >= ARRAY_SIZE(stack)) {
+					free(classes);
+					return NULL;
+				}
+				stack[depth++] = lp;
+			} else if (lp->l_text[i] == '}' && depth > 0) {
+				depth--;
+			}
+		}
+		if (lp == dotp)
+			break;
+	}
+	free(classes);
+	return depth > 0 ? stack[depth - 1] : NULL;
 }
 
 /*
@@ -533,6 +784,40 @@ int insbrace(int n, int c)
 			if (ch != ' ' && ch != '\t')
 				return insert_char(n, c);
 		}
+
+	/*
+	 * A closing brace belongs at the indentation of the line that
+	 * opened it.  Find that line without counting the braces inside
+	 * comments and strings.
+	 */
+	if (c == '}') {
+		struct line *match = matching_open_brace(curwp->w_dotp,
+							 curwp->w_doto);
+
+		if (!match)
+			return insert_char(n, c);
+
+		target = 0;
+		for (i = 0; i < line_length(match); i++) {
+			ch = lgetc(match, i);
+			if (ch == ' ')
+				target++;
+			else if (ch == '\t')
+				target = (target | tabmask) + 1;
+			else
+				break;
+		}
+
+		curwp->w_doto = 0;
+		while (curwp->w_doto < line_length(curwp->w_dotp)) {
+			ch = lgetc(curwp->w_dotp, curwp->w_doto);
+			if (ch != ' ' && ch != '\t')
+				break;
+			delete_bytes(1, FALSE);
+		}
+		insert_char(target, ' ');
+		return insert_char(n, c);
+	}
 
 	/* chercher le caractere oppose correspondant */
 	switch (c) {
@@ -657,12 +942,11 @@ int cmd_delete_blank_lines(int f, int n)
 }
 
 /*
- * Insert a newline, then enough tabs and spaces to duplicate the indentation
- * of the previous line. Assumes tabs are every eight characters. Quite simple.
- * Figure out the indentation of the current line. Insert a newline by calling
- * the standard routine. Insert the indentation by inserting the right number
- * of tabs and spaces. Return TRUE if all ok. Return FALSE if one of the
- * subcomands failed. Normally bound to "C-J".
+ * Insert a newline, then enough spaces to duplicate the indentation of the
+ * previous line.  Figure out the indentation of the current line. Insert a
+ * newline by calling the standard routine, then insert the indentation.
+ * Return TRUE if all ok. Return FALSE if one of the subcomands failed.
+ * Normally bound to "C-J".
  */
 int cmd_newline_and_indent(int f, int n)
 {
@@ -674,6 +958,12 @@ int cmd_newline_and_indent(int f, int n)
 		return readonly_error();		/* we are in read only mode     */
 	if (n < 0)
 		return FALSE;
+
+	/* C mode gets the same smart newline whether the Enter key sends
+	 * CR or LF. */
+	if (n == 1 && (curbp->b_mode & MDCMOD) && curwp->w_dotp != curbp->b_linep)
+		return cinsert();
+
 	while (n--) {
 		nicol = 0;
 		for (i = 0; i < line_length(curwp->w_dotp); ++i) {
@@ -684,8 +974,8 @@ int cmd_newline_and_indent(int f, int n)
 				nicol |= tabmask;
 			++nicol;
 		}
-		if (insert_newline() == FALSE || ((i = nicol / 8) != 0 && insert_char(i, '\t') == FALSE)
-		    || ((i = nicol % 8) != 0 && insert_char(i, ' ') == FALSE))
+		if (insert_newline() == FALSE ||
+		    (nicol != 0 && insert_char(nicol, ' ') == FALSE))
 			return FALSE;
 	}
 	return TRUE;
@@ -871,8 +1161,10 @@ int adjustmode(int kind, int global)
 			else
 				curbp->b_mode &= ~(1 << i);
 			/* display new mode line */
-			if (global == 0)
+			if (global == 0) {
 				update_modeline();
+				curwp->w_flag |= WFHARD;
+			}
 			msg_erase();		/* erase the junk */
 			return TRUE;
 		}
@@ -1025,6 +1317,11 @@ int fmatch(int ch)
 	int count;				/* current fence level count */
 	char opench;				/* open fence */
 	char c;					/* current character in scan */
+
+	// Without a pause the cursor would be back before anyone saw the
+	// match, so the scan would be wasted.
+	if (!term.t_pause)
+		return FALSE;
 
 	/* first get the display update out there */
 	update();

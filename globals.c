@@ -12,15 +12,15 @@ int can_erase_to_eol = TRUE;			/* terminal has an erase-to-end-of-line */
 int can_reverse_video = FALSE;			/* terminal has reverse video */
 char *modename[] = {				/* name of modes                */
 	"WRAP", "CMODE", "SPELL", "EXACT", "VIEW", "OVER",
-	"MAGIC", "ASAVE", "UTF-8"
+	"MAGIC", "ASAVE", "UTF-8", "HILITE"
 };
 
 char *mode2name[] = {				/* name of modes                */
 	"Wrap", "Cmode", "Spell", "Exact", "View", "Over",
-	"Magic", "Asave", "utf-8"
+	"Magic", "Asave", "utf-8", "Hilite"
 };
 
-char modecode[] = "WCSEVOMAU";			/* letters to represent modes   */
+char modecode[] = "WCSEVOMAUH";			/* letters to represent modes   */
 int global_mode = 0;				/* default modes for new buffers, the $gmode setting */
 int global_flags = GFREAD;			/* global control flags, the $gflags setting */
 int autosave_interval = 256;			/* changes between autosaves, the $asave setting */
@@ -35,13 +35,14 @@ struct buffer *store_buffer = NULL;		/* the buffer they are being captured into 
 int shown_row = HUGE;				/* where the terminal is actually showing it */
 int shown_col = HUGE;				/* and its column, so a move can be skipped */
 int left_column = 0;				/* leftmost column shown of a sideways-scrolled line */
+int line_numbers = TRUE;			/* show line numbers in a left gutter */
 int meta_char = CONTROL | '[';			/* current meta character */
 int ctlx_char = CONTROL | 'X';			/* current control-X prefix character */
 int repeat_key = CONTROL | 'U';		/* current universal repeat key */
 int abort_char = CONTROL | 'G';			/* current abort character */
 
 int quote_char = 0x11;				/* quote the next character, during ask_string() */
-int tabmask = 0x07;				/* tab stops are every tabmask + 1 columns */
+int tabmask = 0x03;				/* tab stops are every tabmask + 1 columns */
 struct kill *kill_last = NULL;			/* the chunk being filled, at the end of the list */
 struct kill *kill_head = NULL;			/* first chunk of the kill buffer, or NULL */
 int kill_used = KBLOCK;				/* bytes used in that last chunk */
